@@ -106,7 +106,7 @@ func newSyncStatusReconciler(t *testing.T, p *pilotv1.DataPipeline) *DataPipelin
 	return &DataPipelineReconciler{Client: c, Scheme: scheme}
 }
 
-func getPipeline(t *testing.T, r *DataPipelineReconciler, p *pilotv1.DataPipeline) *pilotv1.DataPipeline {
+func getSyncedPipeline(t *testing.T, r *DataPipelineReconciler, p *pilotv1.DataPipeline) *pilotv1.DataPipeline {
 	t.Helper()
 	got := &pilotv1.DataPipeline{}
 	key := types.NamespacedName{Namespace: p.Namespace, Name: p.Name}
@@ -126,7 +126,7 @@ func TestSyncStatus_Succeeded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := getPipeline(t, r, p)
+	got := getSyncedPipeline(t, r, p)
 	if got.Status.Phase != pilotv1.DataPipelineSucceeded {
 		t.Errorf("Phase = %q, want Succeeded", got.Status.Phase)
 	}
@@ -150,7 +150,7 @@ func TestSyncStatus_Failed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := getPipeline(t, r, p)
+	got := getSyncedPipeline(t, r, p)
 	if got.Status.Phase != pilotv1.DataPipelineFailed {
 		t.Errorf("Phase = %q, want Failed", got.Status.Phase)
 	}
@@ -166,14 +166,14 @@ func TestSyncStatus_NoTerminalPods(t *testing.T) {
 	p := newTestPipeline(nil)
 	p.Status.Phase = pilotv1.DataPipelineRunning
 	r := newSyncStatusReconciler(t, p)
-	before := getPipeline(t, r, p)
+	before := getSyncedPipeline(t, r, p)
 
 	job := &batchv1.Job{Status: batchv1.JobStatus{Active: 1}}
 	if _, err := r.syncStatus(context.Background(), nil, p, job); err != nil {
 		t.Fatal(err)
 	}
 
-	after := getPipeline(t, r, p)
+	after := getSyncedPipeline(t, r, p)
 	if after.Status.Phase != pilotv1.DataPipelineRunning {
 		t.Errorf("Phase = %q, want Running", after.Status.Phase)
 	}
