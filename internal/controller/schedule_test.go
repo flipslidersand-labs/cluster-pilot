@@ -22,9 +22,17 @@ func scheduledWaiting(nextRun time.Time) (*pilotv1.DataPipeline, *batchv1.Job) {
 	p.Status.Runs = 0
 	p.Status.NextRunTime = &next
 
+	isController := true
 	old := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: "p-run-1", Namespace: "default"},
-		Status:     batchv1.JobStatus{Succeeded: 1},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "p-run-1", Namespace: "default",
+			Labels: map[string]string{"datapipeline": "p"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: pilotv1.GroupVersion.String(), Kind: "DataPipeline",
+				Name: "p", UID: p.UID, Controller: &isController,
+			}},
+		},
+		Status:    batchv1.JobStatus{Succeeded: 1},
 	}
 	return p, old
 }
@@ -84,5 +92,19 @@ func TestSchedule_AtNextRunTimeReplacesOldJob(t *testing.T) {
 	}
 	if p := getPipeline(t, r); p.Status.Phase != pilotv1.DataPipelineRunning {
 		t.Errorf("Phase = %q, want Running", p.Status.Phase)
+	}
+}
+
+func TestSchedule_AtNextRunTimeRemovesAllPreviousCycleJobs(t *testing.T) {
+	p, run1 := scheduledWaiting(time.Now().Add(-time.Minute))
+	run2 := run1.DeepCopy()
+	run2.Name = "p-run-2"
+	r := newTestReconciler(t, p, run1, run2)
+
+	reconcileOnce(t, r)
+
+	jobs := listJobs(t, r)
+	if len(jobs) != 1 || jobs[0].Name != "p-run-1" || jobs[0].Status.Succeeded != 0 {
+		t.Fatalf("jobs = %v, want only a fresh p-run-1", jobs)
 	}
 }

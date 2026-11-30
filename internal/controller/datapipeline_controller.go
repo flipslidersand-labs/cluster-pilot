@@ -128,14 +128,19 @@ func currentJobName(p *pilotv1.DataPipeline) string {
 // startScheduledRun removes the finished Job of the previous cycle (if any) and
 // creates the Job for the new cycle.
 func (r *DataPipelineReconciler) startScheduledRun(ctx context.Context, p *pilotv1.DataPipeline) (ctrl.Result, error) {
-	old := &batchv1.Job{}
-	err := r.Get(ctx, client.ObjectKey{Name: currentJobName(p), Namespace: p.Namespace}, old)
-	if err == nil {
+	// The previous cycle may have left several Jobs (run-1..run-N after retries).
+	var olds batchv1.JobList
+	if err := r.List(ctx, &olds, client.InNamespace(p.Namespace), client.MatchingLabels{"datapipeline": p.Name}); err != nil {
+		return ctrl.Result{}, err
+	}
+	for i := range olds.Items {
+		old := &olds.Items[i]
+		if !metav1.IsControlledBy(old, p) {
+			continue
+		}
 		if err := r.Delete(ctx, old, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
 			return ctrl.Result{}, err
 		}
-	} else if !errors.IsNotFound(err) {
-		return ctrl.Result{}, err
 	}
 
 	res, err := r.createJob(ctx, p)
