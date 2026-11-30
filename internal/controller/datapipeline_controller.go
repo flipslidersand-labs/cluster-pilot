@@ -17,6 +17,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	pilotv1 "github.com/flipslidersand/cluster-pilot/api/v1"
 )
@@ -225,30 +226,49 @@ func (r *DataPipelineReconciler) desiredJob(p *pilotv1.DataPipeline, name string
 }
 
 func (r *DataPipelineReconciler) SetupMetrics() error {
-	var err error
-	r.reconcileTotal = prometheus.NewCounter(prometheus.CounterOpts{
+	total := prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "datapipeline_reconcile_total",
 		Help: "Total number of DataPipeline reconciliations",
 	})
-	if err = prometheus.Register(r.reconcileTotal); err != nil {
-		// Counter already registered, that's okay
+	if err := metrics.Registry.Register(total); err != nil {
+		are, ok := err.(prometheus.AlreadyRegisteredError)
+		if !ok {
+			return err
+		}
+		existing, ok := are.ExistingCollector.(prometheus.Counter)
+		if !ok {
+			return err
+		}
+		total = existing
 	}
+	r.reconcileTotal = total
 
-	r.pipelineDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+	duration := prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "datapipeline_reconcile_duration_seconds",
 		Help:    "Reconciliation duration in seconds",
 		Buckets: prometheus.ExponentialBuckets(0.01, 2, 10),
 	})
-	if err = prometheus.Register(r.pipelineDuration); err != nil {
-		// Histogram already registered, that's okay
+	if err := metrics.Registry.Register(duration); err != nil {
+		are, ok := err.(prometheus.AlreadyRegisteredError)
+		if !ok {
+			return err
+		}
+		existing, ok := are.ExistingCollector.(prometheus.Histogram)
+		if !ok {
+			return err
+		}
+		duration = existing
 	}
+	r.pipelineDuration = duration
 
 	r.tracer = otel.Tracer("cluster-pilot")
 	return nil
 }
 
 func (r *DataPipelineReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	_ = r.SetupMetrics()
+	if err := r.SetupMetrics(); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&pilotv1.DataPipeline{}).
 		Owns(&batchv1.Job{}).
