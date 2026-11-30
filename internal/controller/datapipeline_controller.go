@@ -142,7 +142,7 @@ func (r *DataPipelineReconciler) checkTimeout(ctx context.Context, p *pilotv1.Da
 	}
 	expiry := p.Status.LastRunTime.Add(p.Spec.Timeout.Duration)
 	if time.Now().After(expiry) && job.Status.Active > 0 {
-		if err := r.Delete(ctx, job); err != nil {
+		if err := r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
 			return err
 		}
 		p.Status.Phase = pilotv1.DataPipelineFailed
@@ -160,7 +160,7 @@ func (r *DataPipelineReconciler) checkRetry(ctx context.Context, p *pilotv1.Data
 	}
 	maxAttempts := int32(p.Spec.Retries) + 1
 	if p.Status.Runs < maxAttempts {
-		if err := r.Delete(ctx, job); err != nil {
+		if err := r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
 			return false, err
 		}
 		_, err := r.createJob(ctx, p)
@@ -239,8 +239,15 @@ func (r *DataPipelineReconciler) desiredJob(p *pilotv1.DataPipeline, name string
 			},
 		},
 	}
-	if p.Spec.Timeout != nil {
+	// Retries are driven by the controller (Spec.Retries), so the Job itself must not retry Pods.
+	backoffLimit := int32(0)
+	job.Spec.BackoffLimit = &backoffLimit
+	if p.Spec.Timeout != nil && p.Spec.Timeout.Duration > 0 {
+		// ActiveDeadlineSeconds must be >= 1; round sub-second timeouts up.
 		secs := int64(p.Spec.Timeout.Seconds())
+		if secs < 1 {
+			secs = 1
+		}
 		job.Spec.ActiveDeadlineSeconds = &secs
 	}
 	return job
