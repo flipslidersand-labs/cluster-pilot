@@ -64,12 +64,12 @@ func (r *DataPipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, nil
 	}
 
-	jobName := fmt.Sprintf("%s-run-%d", pipeline.Name, pipeline.Status.Runs)
+	jobName := currentJobName(pipeline)
 	job := &batchv1.Job{}
 	err := r.Get(ctx, client.ObjectKey{Name: jobName, Namespace: pipeline.Namespace}, job)
 
 	if errors.IsNotFound(err) {
-		return r.createJob(ctx, pipeline, jobName)
+		return r.createJob(ctx, pipeline)
 	}
 	if err != nil {
 		return ctrl.Result{}, err
@@ -80,8 +80,13 @@ func (r *DataPipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	if err := r.checkRetry(ctx, pipeline, job); err != nil {
+	retried, err := r.checkRetry(ctx, pipeline, job)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if retried {
+		// A new Job was created; the old job object is stale. Wait for the next Reconcile.
+		return ctrl.Result{}, nil
 	}
 
 	result, err := r.syncStatus(ctx, logger, pipeline, job)
@@ -97,8 +102,23 @@ func (r *DataPipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return result, nil
 }
 
-func (r *DataPipelineReconciler) createJob(ctx context.Context, p *pilotv1.DataPipeline, name string) (ctrl.Result, error) {
+// jobNameForRun returns the Job name for the n-th run (1-based).
+func jobNameForRun(p *pilotv1.DataPipeline, n int32) string {
+	return fmt.Sprintf("%s-run-%d", p.Name, n)
+}
+
+// currentJobName is the Job of the current attempt: run Runs, or run 1 before any Job exists.
+func currentJobName(p *pilotv1.DataPipeline) string {
+	if p.Status.Runs > 0 {
+		return jobNameForRun(p, p.Status.Runs)
+	}
+	return jobNameForRun(p, 1)
+}
+
+// createJob creates the Job for run Runs+1 and increments Runs.
+func (r *DataPipelineReconciler) createJob(ctx context.Context, p *pilotv1.DataPipeline) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
+	name := jobNameForRun(p, p.Status.Runs+1)
 	job := r.desiredJob(p, name)
 	if err := ctrl.SetControllerReference(p, job, r.Scheme); err != nil {
 		return ctrl.Result{}, err
@@ -131,20 +151,21 @@ func (r *DataPipelineReconciler) checkTimeout(ctx context.Context, p *pilotv1.Da
 	return nil
 }
 
-func (r *DataPipelineReconciler) checkRetry(ctx context.Context, p *pilotv1.DataPipeline, job *batchv1.Job) error {
+// checkRetry replaces a failed Job with a new one while attempts remain.
+// It returns true when a new Job was created.
+func (r *DataPipelineReconciler) checkRetry(ctx context.Context, p *pilotv1.DataPipeline, job *batchv1.Job) (bool, error) {
 	if job.Status.Failed == 0 {
-		return nil
+		return false, nil
 	}
 	maxAttempts := int32(p.Spec.Retries) + 1
 	if p.Status.Runs < maxAttempts {
 		if err := r.Delete(ctx, job); err != nil {
-			return err
+			return false, err
 		}
-		newJobName := fmt.Sprintf("%s-run-%d", p.Name, p.Status.Runs+1)
-		_, err := r.createJob(ctx, p, newJobName)
-		return err
+		_, err := r.createJob(ctx, p)
+		return err == nil, err
 	}
-	return nil
+	return false, nil
 }
 
 func (r *DataPipelineReconciler) syncStatus(
