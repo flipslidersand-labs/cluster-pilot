@@ -65,6 +65,15 @@ func (r *DataPipelineReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, nil
 	}
 
+	// Scheduled and waiting for the next run: the Job named by currentJobName is the
+	// previous (finished) run, so it must not be synced again.
+	if pipeline.Spec.Schedule != "" && pipeline.Status.Phase == pilotv1.DataPipelinePending && pipeline.Status.NextRunTime != nil {
+		if wait := time.Until(pipeline.Status.NextRunTime.Time); wait > 0 {
+			return ctrl.Result{RequeueAfter: wait}, nil
+		}
+		return r.startScheduledRun(ctx, pipeline)
+	}
+
 	jobName := currentJobName(pipeline)
 	job := &batchv1.Job{}
 	err := r.Get(ctx, client.ObjectKey{Name: jobName, Namespace: pipeline.Namespace}, job)
@@ -116,6 +125,32 @@ func currentJobName(p *pilotv1.DataPipeline) string {
 	return jobNameForRun(p, 1)
 }
 
+// startScheduledRun removes the finished Job of the previous cycle (if any) and
+// creates the Job for the new cycle.
+func (r *DataPipelineReconciler) startScheduledRun(ctx context.Context, p *pilotv1.DataPipeline) (ctrl.Result, error) {
+	// The previous cycle may have left several Jobs (run-1..run-N after retries).
+	var olds batchv1.JobList
+	if err := r.List(ctx, &olds, client.InNamespace(p.Namespace), client.MatchingLabels{"datapipeline": p.Name}); err != nil {
+		return ctrl.Result{}, err
+	}
+	for i := range olds.Items {
+		old := &olds.Items[i]
+		if !metav1.IsControlledBy(old, p) {
+			continue
+		}
+		if err := r.Delete(ctx, old, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	res, err := r.createJob(ctx, p)
+	if errors.IsAlreadyExists(err) {
+		// The old Job is still terminating; try again shortly.
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	return res, err
+}
+
 // createJob creates the Job for run Runs+1 and increments Runs.
 func (r *DataPipelineReconciler) createJob(ctx context.Context, p *pilotv1.DataPipeline) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -142,7 +177,7 @@ func (r *DataPipelineReconciler) checkTimeout(ctx context.Context, p *pilotv1.Da
 	}
 	expiry := p.Status.LastRunTime.Add(p.Spec.Timeout.Duration)
 	if time.Now().After(expiry) && job.Status.Active > 0 {
-		if err := r.Delete(ctx, job); err != nil {
+		if err := r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
 			return err
 		}
 		p.Status.Phase = pilotv1.DataPipelineFailed
@@ -160,7 +195,7 @@ func (r *DataPipelineReconciler) checkRetry(ctx context.Context, p *pilotv1.Data
 	}
 	maxAttempts := int32(p.Spec.Retries) + 1
 	if p.Status.Runs < maxAttempts {
-		if err := r.Delete(ctx, job); err != nil {
+		if err := r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil {
 			return false, err
 		}
 		_, err := r.createJob(ctx, p)
@@ -239,8 +274,15 @@ func (r *DataPipelineReconciler) desiredJob(p *pilotv1.DataPipeline, name string
 			},
 		},
 	}
-	if p.Spec.Timeout != nil {
+	// Retries are driven by the controller (Spec.Retries), so the Job itself must not retry Pods.
+	backoffLimit := int32(0)
+	job.Spec.BackoffLimit = &backoffLimit
+	if p.Spec.Timeout != nil && p.Spec.Timeout.Duration > 0 {
+		// ActiveDeadlineSeconds must be >= 1; round sub-second timeouts up.
 		secs := int64(p.Spec.Timeout.Seconds())
+		if secs < 1 {
+			secs = 1
+		}
 		job.Spec.ActiveDeadlineSeconds = &secs
 	}
 	return job
